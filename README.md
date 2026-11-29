@@ -2,32 +2,51 @@
 
 Consome a fila de alertas e decide o que acionar. Em Elixir.
 
-## Scanners em Ruby
+## Criticidade de um alerta
 
-Para interpretar um alerta, o broker usa gems Ruby de scanner, como o `gem-critic-alerts` (ainda sem repo). A BEAM não carrega uma gem, então o scanner roda como um **processo do sistema**: o broker escreve uma linha de JSON no `stdin` e lê uma linha de JSON do `stdout`. Um processo atende um alerta.
+`WorkerAlertBroker.Criticality` interpreta um alerta: diz **quão crítico ele é e por quê**. O worker lê o resultado e decide o que acionar pela regra de negócio. A interpretação é uma função pura, sem I/O e sem regra de negócio, e todo sinal é determinístico e explicável.
 
 ```elixir
-WorkerAlertBroker.Scanner.run({"gem-critic-alerts", []}, %{
-  "alert" => alert,
-  "service" => service,
-  "related" => related
-})
-#=> {:ok, %{scanner: "critic-alerts", assessment: %{...}}} | {:error, reason}
+WorkerAlertBroker.Criticality.assess(alert, graph, open_alerts)
+#=> %Assessment{level: :high, reasons: [%{signal: :declared, level: :low}, ...]}
 ```
 
-- A requisição leva `api_version` (hoje 1). A resposta precisa trazer o mesmo `api_version`, `scanner` e `assessment`. Outra versão é recusada.
-- O scanner **só interpreta** os dados que recebe: não faz I/O nem tem regra de negócio. Quem decide o que acionar é o broker.
-- O formato de `alert`, `service`, `related` e `assessment` está em aberto e deve ir para `contracts`. O módulo repassa esses campos sem alterá-los.
-- A gem não tem relação com o `parrot`, que roda só na CI.
-- A imagem do broker precisa ter Ruby e a gem instalados.
+Os sinais, nesta ordem:
 
-Falhas voltam como `{:error, reason}` (`:executable_not_found`, `:timeout`, `{:exit_status, n}`, `{:api_version_mismatch, v}`, `{:invalid_response, motivo}` e outras) e nunca derrubam o processo que chamou.
+1. **`declared`**: a `criticality` do serviço no `service.yaml` (`:medium` se o serviço não está no grafo).
+2. **`blast_radius`**: quem depende do serviço o eleva. Um dependente a `h` saltos vale o próprio nível rebaixado `h` vezes: um dependente `critical` deixa o serviço em `high` no mínimo, e a dois saltos em `medium`. Só sobe, nunca desce.
+3. **`cascade`**: dois ou mais serviços vizinhos (até 2 saltos, nos dois sentidos) com alertas abertos elevam um nível.
+4. **`alert_type`**: um alerta `unavailable` eleva um nível.
+
+O resultado nunca fica abaixo do nível declarado e nunca passa de `critical`. Só os sinais que mudaram o nível aparecem em `reasons`, depois do `declared`.
+
+### Fronteira com o resto do sistema
+
+O `contracts` ainda não define o formato. `Criticality.assess_payload/1` recebe o payload externo (chaves em string), converte pelo módulo `Criticality.Input`, avalia e devolve um mapa pronto para JSON. Quando o formato for definido, só o `Input` muda.
+
+```elixir
+Criticality.assess_payload(%{
+  "alert" => %{"id" => "a1", "service_id" => "db", "type" => "unavailable"},
+  "services" => [
+    %{"id" => "db", "criticality" => "low"},
+    %{"id" => "checkout", "criticality" => "critical", "dependencies" => ["db"]}
+  ],
+  "open_alerts" => []
+})
+#=> {:ok, %{"api_version" => 1, "level" => "critical", "reasons" => [...]}}
+```
+
+A avaliação leva `api_version` (hoje 1), para quem a consome conferir.
+
+### Ainda não usa
+
+Tráfego e erros (dependem do `ms-vigilant`), duração, recorrência e estado do serviço. Ficam para depois.
 
 ## Verificação
 
 ```sh
-mix test
+mix test --cover
 mix format --check-formatted
 ```
 
-Os testes usam Ruby como scanner falso, então precisam do `ruby` no `PATH`.
+Os testes incluem propriedades (`StreamData`) sobre grafos com ciclos. O `mix test --cover` falha se a cobertura ficar abaixo de 90%.
